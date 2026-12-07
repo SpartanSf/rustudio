@@ -1577,6 +1577,7 @@ impl Editor {
                         j.waiting(attempt, msg);
                     }
                 }
+                LiveEvent::InitialProgress { .. } | LiveEvent::InitialModel(_) => {}
                 LiveEvent::Identity(user) => {
                     live.owner_user = Some(user);
                     if live.last_collab_status.is_none() && live.collaborators_service.is_some() {

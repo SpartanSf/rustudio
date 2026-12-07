@@ -244,6 +244,7 @@ struct LiveView {
     /// backlog after a long Play): the next poll gets a bigger budget so the
     /// catch-up ends quickly instead of replaying collaborators' cameras.
     backlogged: bool,
+    initial_model_used: bool,
     drafts: crate::live_drafts::DraftStore,
     script_service: Option<u64>,
     version_control_service: Option<u64>,
@@ -989,13 +990,13 @@ impl Editor {
             j.found(universe, "", "");
             self.cloud.join = Some(j);
         }
-        match rustudio_net::live::LiveSession::connect(universe, place) {
+        match rustudio_net::live::LiveSession::connect_for_editor(universe, place) {
             Ok(session) => {
                 self.cloud.open_error = None;
                 self.cloud.live = Some(LiveView {
                     session, model: rustudio_net::model::LiveModel::new(),
                     origin: self.cloud.live_origin.take(), place, universe, document_id: None, requested_document_id: self.game.doc.id,
-                    owner_user: None, own_player: None, publish_service: None, save_pending: None, sync_failed: false, backlogged: false, drafts: crate::live_drafts::DraftStore::for_place(place), script_service: None, version_control_service: None, remote_cursor_service: None, collaborators_service: None, script_configuration_sent: false, next_script_request: 1, script_commits: HashMap::new(), live_ot_sessions: HashMap::new(), ot_by_session_id: HashMap::new(), next_ot_session_id: 1, remote_cursors: HashMap::new(), vc_script_editors: HashMap::new(), vc_editing_scripts: HashSet::new(), last_collab_status: None, last_remote_cursor_sent: HashMap::new(), deleted_drafts: HashMap::new(),
+                    owner_user: None, own_player: None, publish_service: None, save_pending: None, sync_failed: false, backlogged: false, initial_model_used: false, drafts: crate::live_drafts::DraftStore::for_place(place), script_service: None, version_control_service: None, remote_cursor_service: None, collaborators_service: None, script_configuration_sent: false, next_script_request: 1, script_commits: HashMap::new(), live_ot_sessions: HashMap::new(), ot_by_session_id: HashMap::new(), next_ot_session_id: 1, remote_cursors: HashMap::new(), vc_script_editors: HashMap::new(), vc_editing_scripts: HashSet::new(), last_collab_status: None, last_remote_cursor_sent: HashMap::new(), deleted_drafts: HashMap::new(),
                     last_presence: std::time::Instant::now(), last_camera: None, labels: HashMap::new(), deleted: HashMap::new(), sent: Default::default(), unsynced: Vec::new(), collaborators: HashSet::new(), players: HashMap::new(), selections: HashMap::new(), last_selection: None, last_activity: std::time::Instant::now(), last_active: None, saved_terrain: None, terrain_lods: HashMap::new(),
                 });
                 self.info(format!("Joining live Team Create place {place}…"));
@@ -2297,6 +2298,28 @@ impl Editor {
                 LiveEvent::Waiting(attempt, message) => {
                     if let Some(j) = self.cloud.join.as_mut() { j.waiting(attempt, message); }
                 }
+                LiveEvent::InitialProgress { instances, batches } => {
+                    if live.document_id.is_none() {
+                        if let Some(j) = self.cloud.join.as_mut() {
+                            j.progress(instances, batches);
+                        }
+                        ctx.request_repaint();
+                    }
+                }
+                LiveEvent::InitialModel(init) => {
+                    if live.document_id.is_none() {
+                        live.initial_model_used = true;
+                        live.model = init.model;
+                        terrain_packets.extend(init.terrain);
+                        for (pid, sel) in init.selections {
+                            live.selections.insert(pid, sel.into_iter().collect());
+                        }
+                        let n = live.model.instance_count();
+                        if let Some(j) = self.cloud.join.as_mut() {
+                            j.data(n);
+                        }
+                    }
+                }
                 LiveEvent::Batch(ops) => {
                     let joining = live.document_id.is_none();
                     if live.document_id.is_some() {
@@ -2799,6 +2822,27 @@ impl Editor {
                         }
                         live.document_id = Some(self.game.doc.id);
                         self.game.doc.marks_for(rustudio_core::doc::Reader::TeamCreate);
+                        if live.initial_model_used {
+                            let mut draft_warnings = Vec::new();
+                            for inst in self.game.doc.dom.descendants() {
+                                if let Some(rbx_types::Variant::String(source)) =
+                                    inst.properties.get(&rbx_dom_weak::ustr("Source"))
+                                {
+                                    if let Some(id) = live.model.server_id(inst.referent()) {
+                                        let guid = match inst.properties.get(&rbx_dom_weak::ustr("ScriptGuid")) {
+                                            Some(rbx_types::Variant::String(g)) => Some(g.as_str()),
+                                            _ => None,
+                                        };
+                                        if let Err(error) = live.drafts.register(id, guid, source.clone()) {
+                                            draft_warnings.push(error);
+                                        }
+                                    }
+                                }
+                            }
+                            for error in draft_warnings {
+                                self.warn(error);
+                            }
+                        }
                         Self::sync_live_peers_from_dom(&self.game.doc.dom, &mut live);
                         live.publish_service = self.game.doc.dom.descendants().find(|i| i.class.as_str()=="TeamCreatePublishService").and_then(|i| live.model.server_id(i.referent()));
                         live.script_service=self.game.doc.dom.descendants().find(|i|i.class.as_str()=="LiveScriptingService").and_then(|i|live.model.server_id(i.referent()));
@@ -2954,8 +2998,13 @@ impl Editor {
         }
         if let Err(error)=live.drafts.flush_due() {self.warn(error);}
         if keep {
+            let backlogged = live.backlogged;
             self.cloud.live = Some(live);
-            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+            if backlogged {
+                ctx.request_repaint();
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(16));
+            }
         } else {
             self.fail_live_save(&mut live, "Team Create disconnected before confirming the save; check Version History before retrying");
         }

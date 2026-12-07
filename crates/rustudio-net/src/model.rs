@@ -516,7 +516,13 @@ impl LiveModel {
             _ => None,
         });
         let name = name.unwrap_or_else(|| default_instance_name(class.as_str()).to_owned());
-        let r = self.dom.insert(parent, InstanceBuilder::empty().with_class(class).with_name(name));
+        let r = self.dom.insert(
+            parent,
+            InstanceBuilder::empty()
+                .with_class(class)
+                .with_name(name)
+                .with_prop_map(rbx_dom_weak::PropMap::with_capacity(props.len())),
+        );
         self.refs.insert(id, r);
         self.resolve_pending_refs(id, r);
         for prop in props {
