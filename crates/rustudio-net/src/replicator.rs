@@ -386,7 +386,7 @@ impl Schema {
         c.varint()?;
         for ci in 0..n_classes {
             let name = c.varstr()?;
-            let mut props = Vec::new();
+            let mut props = Vec::with_capacity(8);
             for pi in 0..c.varint()? {
                 let pname = c.varstr()?;
                 let ty = c.u8()?;
@@ -1056,7 +1056,11 @@ const MAX_NET_ASSET_BYTES: usize = 64 * 1024 * 1024;
 
 /// A raw LZ4 block (no frame), decoded until the input ends.
 pub fn lz4_block(src: &[u8]) -> Option<Vec<u8>> {
-    let mut out: Vec<u8> = Vec::with_capacity(src.len().min(4096));
+    lz4_block_with_cap(src, src.len().min(4096))
+}
+
+fn lz4_block_with_cap(src: &[u8], cap: usize) -> Option<Vec<u8>> {
+    let mut out: Vec<u8> = Vec::with_capacity(cap.min(MAX_NET_ASSET_BYTES));
     let mut i = 0usize;
     let len = |i: &mut usize, mut n: usize| -> Option<usize> {
         if n == 15 {
@@ -1075,7 +1079,9 @@ pub fn lz4_block(src: &[u8]) -> Option<Vec<u8>> {
         let tok = src[i];
         i += 1;
         let ll = len(&mut i, (tok >> 4) as usize)?;
-        if out.len().checked_add(ll)? > MAX_NET_ASSET_BYTES { return None; }
+        if out.len().checked_add(ll)? > MAX_NET_ASSET_BYTES {
+            return None;
+        }
         out.extend_from_slice(src.get(i..i.checked_add(ll)?)?);
         i += ll;
         if i >= src.len() {
@@ -1087,11 +1093,22 @@ pub fn lz4_block(src: &[u8]) -> Option<Vec<u8>> {
             return None;
         }
         let ml = len(&mut i, (tok & 15) as usize)? + 4;
-        if out.len().checked_add(ml)? > MAX_NET_ASSET_BYTES { return None; }
+        if out.len().checked_add(ml)? > MAX_NET_ASSET_BYTES {
+            return None;
+        }
         let start = out.len() - off;
-        for k in 0..ml {
-            let b = out[start + k];
-            out.push(b);
+        if off >= ml {
+            out.extend_from_within(start..start + ml);
+        } else if off == 1 {
+            out.resize(out.len() + ml, out[start]);
+        } else {
+            let mut remaining = ml;
+            while remaining > 0 {
+                let avail = out.len() - start;
+                let chunk = remaining.min(avail);
+                out.extend_from_within(start..start + chunk);
+                remaining -= chunk;
+            }
         }
     }
     Some(out)
@@ -1108,7 +1125,7 @@ pub fn decompress_packet(body: &[u8]) -> R<Vec<u8>> {
     if size == 0 || size > MAX_NET_ASSET_BYTES {
         return bad("compressed packet size out of range");
     }
-    let out = lz4_block(&body[c.o..])
+    let out = lz4_block_with_cap(&body[c.o..], size)
         .filter(|o| o.len() == size)
         .ok_or_else(|| DecodeError::Bad("compressed packet LZ4 data didn't decode".into()))?;
     if out[0] == packet_id::COMPRESSED {
@@ -1459,7 +1476,7 @@ impl Decoder {
                     if size > MAX_NET_ASSET_BYTES {
                         return bad("net asset decoded size exceeds limit");
                     }
-                    match lz4_block(&data[h.o..]).filter(|o| o.len() == size) {
+                    match lz4_block_with_cap(&data[h.o..], size).filter(|o| o.len() == size) {
                         Some(mut out) => {
                             let mut holder = vec![3u8, 1];
                             holder.append(&mut out);
@@ -2074,7 +2091,7 @@ impl Decoder {
             .classes
             .get(usize::from(ci))
             .ok_or_else(|| DecodeError::Bad(format!("class {ci}")))?;
-        let mut props = Vec::new();
+        let mut props = Vec::with_capacity(8);
         loop {
             let pi = c.u8()?;
             if pi == 0xff {
@@ -3080,5 +3097,20 @@ mod tests {
             ops.as_slice(),
             [RepOp::Unhandled { kind: ItemKind::Ping }]
         ));
+    }
+
+    #[test]
+    fn lz4_block_handles_non_overlapping_rle_and_overlapping_matches() {
+        // Non-overlapping match: "abcd" (lit 4) + match off=4 len=4 -> "abcdabcd"
+        let non_overlap = [0x40, b'a', b'b', b'c', b'd', 4, 0];
+        assert_eq!(lz4_block(&non_overlap).as_deref(), Some(b"abcdabcd".as_slice()));
+
+        // RLE match (off=1): "X" (lit 1) + match off=1 len=7 (3+4) -> "XXXXXXXX"
+        let rle = [0x13, b'X', 1, 0];
+        assert_eq!(lz4_block(&rle).as_deref(), Some(b"XXXXXXXX".as_slice()));
+
+        // Overlapping multi-byte match (off=3, len=8 = 4+4): "abc" + "abcabcab"
+        let overlap = [0x34, b'a', b'b', b'c', 3, 0];
+        assert_eq!(lz4_block(&overlap).as_deref(), Some(b"abcabcabcab".as_slice()));
     }
 }
