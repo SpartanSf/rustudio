@@ -71,12 +71,39 @@ pub(crate) const BYTES_PER_TICK: usize = 1 << 20;
 /// Written edits kept for the log line a server-ended session prints.
 pub(crate) const RECENT_EDITS: usize = 32;
 
+/// The initial place snapshot built off the UI thread during join.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct InitialLiveData {
+    pub model: crate::model::LiveModel,
+    pub terrain: Vec<(u64, Vec<crate::replicator::TerrainChunk>)>,
+    pub selections: Vec<(u64, Vec<u64>)>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl std::fmt::Debug for InitialLiveData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InitialLiveData")
+            .field("instances", &self.model.instance_count())
+            .field("terrain_packets", &self.terrain.len())
+            .finish()
+    }
+}
+
+/// Placeholder for `wasm32` where `InitialModel` is not emitted.
+#[cfg(target_arch = "wasm32")]
+#[derive(Debug)]
+pub struct InitialLiveData;
+
 #[derive(Debug)]
 pub enum LiveEvent {
     /// Join progress, for the joining dialog: a step starting.
     Stage(JoinStage),
     /// The matchmaker is still preparing the server: (attempt, its message).
     Waiting(u32, String),
+    /// Live join counters from the background model builder.
+    InitialProgress { instances: usize, batches: usize },
+    /// Complete initial place snapshot built on the background worker.
+    InitialModel(Box<InitialLiveData>),
     Batch(Vec<RepOp>),
     Ready,
     Identity(u64),
@@ -183,10 +210,33 @@ impl LiveSession {
         Self::connect_as(universe, place, None)
     }
 
+    /// Connect for the editor UI: builds the initial `LiveModel` and runs
+    /// property sharing on a background worker thread, emitting lightweight
+    /// `InitialProgress` ticks and a single `InitialModel` before `Ready`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn connect_for_editor(universe: u64, place: u64) -> Result<Self> {
+        Self::connect_inner(universe, place, None, true)
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn connect_for_editor(universe: u64, place: u64) -> Result<Self> {
+        Self::connect(universe, place)
+    }
+
     /// [`LiveSession::connect`] as a saved account (account switching's
     /// `roblox-account-<id>` keyring entry) instead of the active session.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn connect_as(universe: u64, place: u64, account: Option<u64>) -> Result<Self> {
+        Self::connect_inner(universe, place, account, false)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn connect_inner(
+        universe: u64,
+        place: u64,
+        account: Option<u64>,
+        build_in_background: bool,
+    ) -> Result<Self> {
         if universe == 0 || place == 0 {
             return Err(NetError::Other("A universe and place are required".into()));
         }
@@ -210,6 +260,7 @@ impl LiveSession {
                     universe,
                     place,
                     account,
+                    build_in_background,
                     &tx,
                     worker_cancel.clone(),
                     command_rx,
@@ -326,6 +377,7 @@ fn prepare_and_run(
     universe: u64,
     place: u64,
     account: Option<u64>,
+    build_in_background: bool,
     tx: &mpsc::SyncSender<LiveEvent>,
     cancel: Arc<AtomicBool>,
     commands: mpsc::Receiver<LiveEdit>,
@@ -417,8 +469,14 @@ fn prepare_and_run(
         .build()
         .map_err(|_| NetError::Other("Could not start Team Create network runtime".into()))?;
     runtime
-        .block_on(run(place, targets, opening, tx.clone(), cancel, commands, next_id, rtt_ms, session.profile.id))
+        .block_on(run(place, targets, opening, build_in_background, tx.clone(), cancel, commands, next_id, rtt_ms, session.profile.id))
         .map_err(|_| NetError::Other("The Team Create network session failed".into()))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) enum BuilderMsg {
+    Ops(Vec<RepOp>),
+    Finish(mpsc::SyncSender<()>),
 }
 
 #[derive(Default)]
@@ -433,6 +491,8 @@ pub(crate) struct InitialState {
     pub(crate) streamed_since_quota: usize,
     pub(crate) last_batch: Option<Instant>,
     pub(crate) delivering: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) builder: Option<mpsc::Sender<BuilderMsg>>,
 }
 
 impl InitialState {
@@ -444,6 +504,106 @@ impl InitialState {
             && !self.delivering
             && self.last_batch.is_some_and(|at| now.duration_since(at) >= QUIET_PERIOD)
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn emit_blocking(tx: &mpsc::SyncSender<LiveEvent>, cancel: &AtomicBool, mut event: LiveEvent) -> bool {
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            return false;
+        }
+        match tx.try_send(event) {
+            Ok(()) => return true,
+            Err(mpsc::TrySendError::Disconnected(_)) => return false,
+            Err(mpsc::TrySendError::Full(value)) => event = value,
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn spawn_initial_builder(
+    tx: mpsc::SyncSender<LiveEvent>,
+    cancel: Arc<AtomicBool>,
+) -> mpsc::Sender<BuilderMsg> {
+    let (btx, brx) = mpsc::channel::<BuilderMsg>();
+    let _ = std::thread::Builder::new()
+        .name("rustudio-tc-builder".into())
+        .spawn(move || {
+            let mut model = crate::model::LiveModel::new();
+            let mut terrain: Vec<(u64, Vec<crate::replicator::TerrainChunk>)> = Vec::new();
+            let mut selections: rustc_hash::FxHashMap<u64, Vec<u64>> = Default::default();
+            let mut batches: usize = 0;
+            let mut last_progress = Instant::now();
+            while let Ok(msg) = brx.recv() {
+                match msg {
+                    BuilderMsg::Ops(ops) => {
+                        if cancel.load(Ordering::Acquire) {
+                            return;
+                        }
+                        batches += (ops.len() + BATCH_SIZE - 1) / BATCH_SIZE;
+                        for op in ops {
+                            match op {
+                                RepOp::Terrain { id, chunks } => {
+                                    terrain.push((id, chunks));
+                                }
+                                RepOp::Event { id, name, args }
+                                    if name == "Player.CloudEditSelectionChanged" =>
+                                {
+                                    if let Some(PropValue::Array(values)) = args.first() {
+                                        let sel = values
+                                            .iter()
+                                            .filter_map(|v| match v {
+                                                PropValue::Ref(Some(r)) => Some(*r),
+                                                _ => None,
+                                            })
+                                            .take(512)
+                                            .collect();
+                                        selections.insert(id, sel);
+                                    }
+                                }
+                                other => {
+                                    model.apply_prepared(crate::model::prepare(other));
+                                }
+                            }
+                        }
+                        if last_progress.elapsed() >= Duration::from_millis(40) {
+                            let _ = tx.try_send(LiveEvent::InitialProgress {
+                                instances: model.instance_count(),
+                                batches,
+                            });
+                            last_progress = Instant::now();
+                        }
+                    }
+                    BuilderMsg::Finish(done_tx) => {
+                        if cancel.load(Ordering::Acquire) {
+                            return;
+                        }
+                        let _ = tx.try_send(LiveEvent::InitialProgress {
+                            instances: model.instance_count(),
+                            batches,
+                        });
+                        if model.dom_mut().share_properties() >= 10_000 {
+                            rustudio_core::heap::trim();
+                        }
+                        let init = InitialLiveData {
+                            model,
+                            terrain,
+                            selections: selections.into_iter().collect(),
+                        };
+                        if !emit_blocking(&tx, &cancel, LiveEvent::InitialModel(Box::new(init))) {
+                            return;
+                        }
+                        if !emit_blocking(&tx, &cancel, LiveEvent::Ready) {
+                            return;
+                        }
+                        let _ = done_tx.send(());
+                        return;
+                    }
+                }
+            }
+        });
+    btx
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -492,6 +652,7 @@ async fn receive_lane(
     cancel: Arc<AtomicBool>,
     seen_sync: Arc<AtomicBool>,
     initial: Arc<Mutex<InitialState>>,
+    ready_done: Arc<AtomicBool>,
     lane_ended: Arc<AtomicBool>,
     shared_schema: Arc<Mutex<Option<Schema>>>,
     next_id: Arc<AtomicU64>,
@@ -712,8 +873,9 @@ async fn receive_lane(
             *shared_schema.lock().unwrap() = decoder.schema.clone();
         }
         reserve_seen_ids(&next_id, &ops);
-        let instances = ops.iter().any(|op| matches!(op, RepOp::NewInstance { .. }));
-        {
+        let new_instances = ops.iter().filter(|op| matches!(op, RepOp::NewInstance { .. })).count();
+        let instances = new_instances > 0;
+        let remaining_ops = {
             let mut state = initial.lock().unwrap();
             if state.local_player.is_none() {
                 state.local_player = ops.iter().find_map(|op| match op {
@@ -724,6 +886,34 @@ async fn receive_lane(
                     _ => None,
                 });
             }
+            state.schema |= decoder.schema.is_some();
+            state.marker |= frame[0] == packet_id::MARKER;
+            if instances || (decoder.initial_data_complete && !state.initial_data_complete) {
+                state.last_batch = Some(Instant::now());
+            }
+            if new_instances > 0 && state.streaming && state.initial_data_complete {
+                state.streamed_since_quota = state.streamed_since_quota.saturating_add(new_instances);
+            }
+            state.instances |= instances;
+            state.initial_data_complete = decoder.initial_data_complete;
+            state.delivering = false;
+            if let Some(btx) = state.builder.as_ref() {
+                if !ops.is_empty() {
+                    let _ = btx.send(BuilderMsg::Ops(ops));
+                }
+                None
+            } else {
+                Some(ops)
+            }
+        };
+        let Some(ops) = remaining_ops else {
+            continue;
+        };
+        while !ready_done.load(Ordering::Acquire) {
+            if cancel.load(Ordering::Acquire) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
         }
         let mut pending = Vec::with_capacity(BATCH_SIZE);
         for op in ops {
@@ -746,18 +936,6 @@ async fn receive_lane(
         if !pending.is_empty() && !emit(&tx, &cancel, LiveEvent::Batch(pending)).await {
             return;
         }
-        let mut state = initial.lock().unwrap();
-        state.schema |= decoder.schema.is_some();
-        state.marker |= frame[0] == packet_id::MARKER;
-        if instances || (decoder.initial_data_complete && !state.initial_data_complete) {
-            state.last_batch = Some(Instant::now());
-        }
-        if instances && state.streaming && state.initial_data_complete {
-            state.streamed_since_quota += 1;
-        }
-        state.instances |= instances;
-        state.initial_data_complete = decoder.initial_data_complete;
-        state.delivering = false;
     }
 }
 
@@ -799,6 +977,7 @@ async fn run(
     place: u64,
     targets: Vec<QuicTarget>,
     opening: Vec<Vec<u8>>,
+    build_in_background: bool,
     tx: mpsc::SyncSender<LiveEvent>,
     cancel: Arc<AtomicBool>,
     commands: mpsc::Receiver<LiveEdit>,
@@ -849,7 +1028,14 @@ async fn run(
     let shared_schema = Arc::new(Mutex::new(None::<Schema>));
     let seen_sync = Arc::new(AtomicBool::new(false));
     let lane_ended = Arc::new(AtomicBool::new(false));
-    let initial = Arc::new(Mutex::new(InitialState { local_user, ..InitialState::default() }));
+    let builder = build_in_background.then(|| spawn_initial_builder(tx.clone(), cancel.clone()));
+    let ready_done = Arc::new(AtomicBool::new(!build_in_background));
+    let initial = Arc::new(Mutex::new(InitialState {
+        local_user,
+        builder,
+        ..InitialState::default()
+    }));
+    let mut finish_rx: Option<mpsc::Receiver<()>> = None;
     let mut held_lanes = vec![rtcio::open_lane(&connection, CH_REPLICATION, lane_tag(0)).await?];
     let mut replication = rtcio::open_lane(&connection, CH_REPLICATION, lane_tag(1)).await?;
     for seq in [2, 4, 7, 8, 9, 10, 12, 13] {
@@ -904,7 +1090,7 @@ async fn run(
             incoming = connection.accept_uni() => {
                 match incoming {
                     Ok(stream) => {
-                        tokio::spawn(receive_lane(place, stream, tx.clone(), cancel.clone(), seen_sync.clone(), initial.clone(), lane_ended.clone(), shared_schema.clone(), next_id.clone()));
+                        tokio::spawn(receive_lane(place, stream, tx.clone(), cancel.clone(), seen_sync.clone(), initial.clone(), ready_done.clone(), lane_ended.clone(), shared_schema.clone(), next_id.clone()));
                     }
                     Err(_) => {
                         emit(&tx, &cancel, LiveEvent::Disconnected("The Team Create connection ended".into())).await;
@@ -939,19 +1125,20 @@ async fn run(
                     }
                     sent_stream_request = true;
                 }
-                // Dynamically replenish 0x1c StreamQuotaItem as streamed batches arrive
-                // so places with >10,000 streamed instances never stall.
-                let need_quota = {
+                // Dynamically replenish 0x1c StreamQuotaItem based on actual streamed
+                // instances so places with >10,000 streamed instances never stall.
+                let quota_delta = {
                     let mut state = initial.lock().unwrap();
-                    if sent_stream_request && state.streaming && state.streamed_since_quota >= 64 {
-                        state.streamed_since_quota = 0;
-                        true
+                    if sent_stream_request && state.streaming && state.streamed_since_quota >= 2_000 {
+                        let delta = state.streamed_since_quota.min(i32::MAX as usize) as i32;
+                        state.streamed_since_quota -= delta as usize;
+                        delta
                     } else {
-                        false
+                        0
                     }
                 };
-                if need_quota {
-                    let _ = rtcio::send(&mut replication, &crate::writer::stream_quota(4_000, i16::MAX)).await;
+                if quota_delta > 0 {
+                    let _ = rtcio::send(&mut replication, &crate::writer::stream_quota(quota_delta, i16::MAX)).await;
                 }
                 // Publish QUIC's measured RTT for the UI status indicator.
                 rtt_ms.store(
@@ -999,10 +1186,35 @@ async fn run(
                     if control_started { rtcio::send(&mut replication, &REP_CONTROL).await?; }
                     last_ping = Instant::now();
                 }
-                let can_finish = !ready && initial.lock().unwrap().can_finish(Instant::now());
+                if let Some(rx) = finish_rx.as_ref() {
+                    match rx.try_recv() {
+                        Ok(()) => {
+                            finish_rx = None;
+                            ready_done.store(true, Ordering::Release);
+                            ready = true;
+                        }
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            finish_rx = None;
+                            ready_done.store(true, Ordering::Release);
+                        }
+                        Err(mpsc::TryRecvError::Empty) => {}
+                    }
+                }
+                let can_finish = !ready && finish_rx.is_none() && initial.lock().unwrap().can_finish(Instant::now());
                 if can_finish {
-                    if !emit(&tx, &cancel, LiveEvent::Ready).await { break; }
-                    ready = true;
+                    let btx = initial.lock().unwrap().builder.take();
+                    if let Some(btx) = btx {
+                        let (done_tx, done_rx) = mpsc::sync_channel(1);
+                        if btx.send(BuilderMsg::Finish(done_tx)).is_ok() {
+                            finish_rx = Some(done_rx);
+                        } else {
+                            ready_done.store(true, Ordering::Release);
+                            break;
+                        }
+                    } else {
+                        if !emit(&tx, &cancel, LiveEvent::Ready).await { break; }
+                        ready = true;
+                    }
                 }
             }
         }
@@ -1271,6 +1483,57 @@ mod tests {
         state.last_batch = Some(finished_at);
         assert!(!state.can_finish(finished_at));
         assert!(state.can_finish(finished_at + QUIET_PERIOD));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn background_initial_builder_emits_populated_model_before_ready() {
+        let (tx, rx) = mpsc::sync_channel(16);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let btx = spawn_initial_builder(tx, cancel);
+        btx.send(BuilderMsg::Ops(vec![
+            RepOp::NewInstance {
+                id: 1,
+                class: "DataModel".into(),
+                parent: None,
+                props: vec![],
+            },
+            RepOp::NewInstance {
+                id: 2,
+                class: "Workspace".into(),
+                parent: Some(1),
+                props: vec![],
+            },
+            RepOp::NewInstance {
+                id: 3,
+                class: "Part".into(),
+                parent: Some(2),
+                props: vec![("Name".into(), PropValue::String("Block".into()))],
+            },
+            RepOp::Event {
+                id: 10,
+                name: "Player.CloudEditSelectionChanged".into(),
+                args: vec![PropValue::Array(vec![PropValue::Ref(Some(3))])],
+            },
+        ]))
+        .unwrap();
+        let (done_tx, done_rx) = mpsc::sync_channel(1);
+        btx.send(BuilderMsg::Finish(done_tx)).unwrap();
+        done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let events: Vec<LiveEvent> = rx.try_iter().collect();
+        let model_idx = events
+            .iter()
+            .position(|e| matches!(e, LiveEvent::InitialModel(_)))
+            .expect("InitialModel emitted");
+        let ready_idx = events
+            .iter()
+            .position(|e| matches!(e, LiveEvent::Ready))
+            .expect("Ready emitted");
+        assert!(model_idx < ready_idx, "InitialModel must precede Ready");
+        let LiveEvent::InitialModel(init) = &events[model_idx] else { unreachable!() };
+        assert_eq!(init.model.instance_count(), 3);
+        assert_eq!(init.selections, vec![(10, vec![3])]);
     }
 }
 

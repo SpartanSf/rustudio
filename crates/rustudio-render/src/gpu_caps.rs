@@ -321,7 +321,9 @@ impl GpuCaps {
             if old_intel(self.vendor, &self.name) {
                 return Some("pre-Skylake Intel graphics".into());
             }
-            if self.device_type == wgpu::DeviceType::IntegratedGpu {
+            if self.device_type == wgpu::DeviceType::IntegratedGpu
+                && !is_apple_silicon(self.vendor, self.backend, &self.name)
+            {
                 return Some(format!("integrated GPU ({})", self.name));
             }
             if self.is_low_vram() {
@@ -338,6 +340,12 @@ impl GpuCaps {
             None
         }
     }
+}
+
+fn is_apple_silicon(vendor: u32, backend: wgpu::Backend, name: &str) -> bool {
+    vendor == 0x106b
+        || (backend == wgpu::Backend::Metal
+            && name.to_ascii_lowercase().starts_with("apple"))
 }
 
 pub(crate) fn texture_vram_budget_for(
@@ -929,6 +937,25 @@ mod tests {
         let reason = renoir.weak_reason().expect("integrated GPU should trigger weak-GPU mode");
         assert!(reason.contains("integrated GPU"), "{reason}");
         assert_eq!(renoir.initial_texture_max_dim(), u32::MAX);
+
+        // Apple Silicon Macs report IntegratedGpu on Metal (vendor 0x106b or 0)
+        // and should keep full quality by default.
+        let apple_m3 = GpuCaps {
+            name: "Apple M3 Max".into(),
+            vendor: 0x106b,
+            backend: wgpu::Backend::Metal,
+            vram_bytes: Some(24 * 1024 * MIB),
+            ..renoir.clone()
+        };
+        assert!(apple_m3.weak_reason().is_none());
+        let apple_m1_zero_vendor = GpuCaps {
+            name: "Apple M1".into(),
+            vendor: 0,
+            backend: wgpu::Backend::Metal,
+            vram_bytes: Some(10 * 1024 * MIB),
+            ..renoir
+        };
+        assert!(apple_m1_zero_vendor.weak_reason().is_none());
     }
 
     #[test]
